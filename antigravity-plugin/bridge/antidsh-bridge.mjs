@@ -217,6 +217,7 @@ export function readRuntime(env = process.env) {
     }
     return {
       ok: false,
+      code: typeof error?.code === 'string' ? error.code : undefined,
       reason: `Could not read runtime discovery file ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
       filePath,
     }

@@ -147,6 +147,8 @@ export async function watchSessions(options) {
 
   const deadline = now() + timeoutMs
   let disconnectStartedAt = null
+  /** @type {string | null} */
+  let lastDisconnectReason = null
   let retryDelayMs = 1000
   let rpcId = 0
   /** @type {Record<string, unknown> | null} */
@@ -158,6 +160,15 @@ export async function watchSessions(options) {
     }
     const remainingMs = deadline - now()
     if (remainingMs <= 0) {
+      if (disconnectStartedAt !== null) {
+        return {
+          exitCode: 2,
+          result: {
+            reason: 'disconnected',
+            error: lastDisconnectReason ?? 'Disconnected until watch timeout',
+          },
+        }
+      }
       return {
         exitCode: 0,
         result: lastTimeoutResult ?? {
@@ -170,6 +181,15 @@ export async function watchSessions(options) {
 
     const rt = readRuntime(env)
     if (!rt.ok) {
+      if (isPermissionErrorCode(rt.code)) {
+        return {
+          exitCode: 2,
+          result: {
+            reason: 'permission-denied',
+            error: `${rt.reason} (re-run outside sandbox to access local dsh runtime)`,
+          },
+        }
+      }
       const failure = await handleDisconnect(rt.reason)
       if (failure !== null) return failure
       continue
@@ -218,7 +238,17 @@ export async function watchSessions(options) {
       if (signal?.aborted) {
         return { exitCode: 130, result: { reason: 'aborted' } }
       }
+      const errorCode = extractErrorCode(error)
       const reason = error instanceof Error ? error.message : String(error)
+      if (isPermissionErrorCode(errorCode)) {
+        return {
+          exitCode: 2,
+          result: {
+            reason: 'permission-denied',
+            error: `Cannot reach dsh at ${rt.url} (${errorCode}: ${reason}; re-run outside sandbox)`,
+          },
+        }
+      }
       const failure = await handleDisconnect(`Cannot reach dsh at ${rt.url} (${reason})`)
       if (failure !== null) return failure
       continue
@@ -236,6 +266,7 @@ export async function watchSessions(options) {
     }
 
     disconnectStartedAt = null
+    lastDisconnectReason = null
     retryDelayMs = 1000
 
     let parsedRpc
@@ -290,6 +321,7 @@ export async function watchSessions(options) {
   async function handleDisconnect(reason) {
     const current = now()
     if (disconnectStartedAt === null) disconnectStartedAt = current
+    lastDisconnectReason = reason
     const graceRemaining = (disconnectStartedAt + reconnectGraceMs) - current
     const totalRemaining = deadline - current
     const waitBudget = Math.min(graceRemaining, totalRemaining)
@@ -307,6 +339,18 @@ export async function watchSessions(options) {
     await sleep(pauseMs, signal)
     return null
   }
+}
+
+function extractErrorCode(error) {
+  if (!error || typeof error !== 'object') return null
+  if (typeof error.code === 'string') return error.code
+  const cause = error.cause
+  if (cause && typeof cause === 'object' && typeof cause.code === 'string') return cause.code
+  return null
+}
+
+function isPermissionErrorCode(code) {
+  return code === 'EACCES' || code === 'EPERM'
 }
 
 function parseToolPayload(result) {

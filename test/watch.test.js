@@ -140,6 +140,33 @@ test('watchSessions recovers from dsh Desktop restart and fails cleanly when gra
     })
     assert.equal(expired.exitCode, 2)
     assert.equal(expired.result.reason, 'disconnected')
+
+    fakeNow = 0
+    const timeoutWhileDisconnected = await watchSessions({
+      sessionIds: ['s1'],
+      reconnectGraceSec: 30,
+      timeoutSec: 30,
+      env: { DSH_HOME: dir },
+      fetchImpl: async () => { throw new Error('ECONNREFUSED') },
+      now: () => fakeNow,
+      sleep: async (ms) => { fakeNow += ms },
+    })
+    assert.equal(timeoutWhileDisconnected.exitCode, 2)
+    assert.equal(timeoutWhileDisconnected.result.reason, 'disconnected')
+
+    const permissionBlocked = await watchSessions({
+      sessionIds: ['s1'],
+      reconnectGraceSec: 30,
+      timeoutSec: 60,
+      env: { DSH_HOME: dir },
+      fetchImpl: async () => {
+        const cause = Object.assign(new Error('connect EACCES 127.0.0.1'), { code: 'EACCES' })
+        throw new TypeError('fetch failed', { cause })
+      },
+      sleep: async () => { throw new Error('should not sleep on permission-denied') },
+    })
+    assert.equal(permissionBlocked.exitCode, 2)
+    assert.equal(permissionBlocked.result.reason, 'permission-denied')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
