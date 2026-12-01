@@ -161,9 +161,14 @@ function sessionDescription(services, controller) {
   const permissionPresets = serviceOf(services.permissionPresets)
   const canBind = isObject(workspaceController) && typeof workspaceController.create === 'function'
   const canList = isObject(workspaceRegistry) && typeof workspaceRegistry.list === 'function'
-  const canConfigurePermissions = isObject(permissionPresets) && typeof permissionPresets.setPreset === 'function'
-  const hasAutoPreset = canConfigurePermissions && Array.isArray(permissionPresets.names)
-    && permissionPresets.names.includes('auto')
+  const canConfigurePermissions = isObject(permissionPresets)
+    && (typeof permissionPresets.setPreset === 'function' || typeof permissionPresets.set === 'function')
+  const hasAutoPreset = canConfigurePermissions && (
+    (Array.isArray(permissionPresets.names) && permissionPresets.names.includes('auto'))
+    || (typeof permissionPresets.catalog === 'function'
+      && Array.isArray(permissionPresets.catalog()?.options)
+      && permissionPresets.catalog().options.some((opt) => opt?.value === 'auto'))
+  )
   const canSelectModel = typeof controller?.selectModel === 'function'
 
   return [
@@ -488,17 +493,34 @@ function readConfigInputs(args) {
  */
 async function applyPermissionPreset(controller, services, sessionId, preset) {
   const permissionPresets = serviceOf(services.permissionPresets)
-  if (!isObject(permissionPresets) || typeof permissionPresets.setPreset !== 'function') {
+  const hasSetPreset = isObject(permissionPresets) && typeof permissionPresets.setPreset === 'function'
+  const hasDirectSet = isObject(permissionPresets) && typeof permissionPresets.set === 'function'
+  if (!hasSetPreset && !hasDirectSet) {
     throw new Error('Permission preset service is unavailable on this host')
   }
+  let resolved = null
   if (typeof controller?.resolveAgent === 'function') {
-    const resolved = await controller.resolveAgent(sessionId)
+    resolved = await controller.resolveAgent(sessionId)
     if (isObject(resolved) && resolved.error !== undefined) {
       throw resolved.error instanceof Error ? resolved.error : new Error(String(resolved.error?.message ?? 'Failed to attach session'))
     }
   }
-  const result = await permissionPresets.setPreset({ sessionId, preset })
-  return isObject(result) && typeof result.currentValue === 'string' ? result.currentValue : preset
+  if (hasSetPreset) {
+    const result = await permissionPresets.setPreset({ sessionId, preset })
+    return isObject(result) && typeof result.currentValue === 'string' ? result.currentValue : preset
+  }
+  const sessions = serviceOf(services.sessions)
+  const session = (isObject(resolved) && isObject(resolved.agent) ? resolved.agent.session : undefined)
+    ?? (isObject(sessions) && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined)
+  if (!isObject(session)) {
+    throw new Error(`No live session "${sessionId}" available for permission preset switch`)
+  }
+  await permissionPresets.set(session, preset)
+  if (typeof permissionPresets.current === 'function') {
+    const current = permissionPresets.current(session)
+    if (typeof current === 'string') return current
+  }
+  return preset
 }
 
 /**

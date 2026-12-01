@@ -456,3 +456,57 @@ test('dsh_session supports catalog, create with auto preset/model, and configure
     (error) => error.code === -32602 && /"model" is required/.test(error.message),
   )
 })
+
+test('dsh_session falls back to permissionPresets.set(session, preset) when setPreset is absent', async () => {
+  const liveSession = { id: 's-legacy' }
+  const fallbackSession = { id: 's-registry' }
+  const setCalls = []
+  let activePreset = 'workspace-write'
+
+  const { controller } = makeController()
+  controller.resolveAgent = async (sessionId) => (
+    sessionId === 's-legacy' ? { agent: { session: liveSession } } : {}
+  )
+
+  const permissionPresets = {
+    catalog: () => ({
+      defaultPreset: 'workspace-write',
+      options: [
+        { value: 'workspace-write', name: 'Workspace Write' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    }),
+    set: (session, preset) => {
+      setCalls.push([session, preset])
+      activePreset = preset
+    },
+    current: () => activePreset,
+  }
+  const sessions = {
+    get: (id) => (id === 's-registry' ? fallbackSession : undefined),
+  }
+
+  const tool = createSessionTool(controller, {
+    permissionPresets: () => permissionPresets,
+    sessions: () => sessions,
+  })
+  assert.match(tool.description, /"auto" \(Auto Review\)/)
+
+  const res1 = await tool.handler({
+    action: 'configure',
+    session_id: 's-legacy',
+    permission_preset: 'auto',
+  })
+  assert.equal(res1.permission_preset, 'auto')
+  assert.equal(setCalls[0][0], liveSession)
+  assert.equal(setCalls[0][1], 'auto')
+
+  const res2 = await tool.handler({
+    action: 'configure',
+    session_id: 's-registry',
+    permission_preset: 'workspace-write',
+  })
+  assert.equal(res2.permission_preset, 'workspace-write')
+  assert.equal(setCalls[1][0], fallbackSession)
+  assert.equal(setCalls[1][1], 'workspace-write')
+})

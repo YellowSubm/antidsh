@@ -92,6 +92,7 @@ export function apply(ctx, config) {
       workspaceController: () => ctx.get('workspaceController'),
       workspaceRegistry: () => ctx.get('workspaceRegistry'),
       permissionPresets: () => ctx.get('permissionPresets'),
+      sessions: () => ctx.get('sessions'),
     }),
     serverInfo: SERVER_INFO,
     instructions: INSTRUCTIONS,
