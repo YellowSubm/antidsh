@@ -11,7 +11,7 @@ import { createWaitTool } from './wait.js'
 
 /**
  * @param {any} controller
- * @param {{ defaultWaitMs?: number, workspaceController?: () => any, workspaceRegistry?: () => any }} [config]
+ * @param {{ defaultWaitMs?: number, workspaceController?: () => any, workspaceRegistry?: () => any, permissionPresets?: () => any }} [config]
  * @returns {import('../protocol.js').ToolDefinition[]}
  */
 export function createTools(controller, config = {}) {
@@ -19,6 +19,7 @@ export function createTools(controller, config = {}) {
     createSessionTool(controller, {
       workspaceController: config.workspaceController,
       workspaceRegistry: config.workspaceRegistry,
+      permissionPresets: config.permissionPresets,
     }),
     createSendTool(controller, { defaultWaitMs: config.defaultWaitMs }),
     createWaitTool(controller),

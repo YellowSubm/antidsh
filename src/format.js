@@ -531,7 +531,7 @@ function failureSummary(category, code, status, message) {
 function failureHint(category) {
   switch (category) {
     case 'auth':
-      return 'Credentials are missing or invalid. Fix them in the dsh web UI, then call dsh_control(action="continue").'
+      return 'Credentials are missing or invalid. Fix them in the dsh UI, then call dsh_control(action="continue").'
     case 'aborted':
       return 'The turn was aborted. Send a new prompt or call dsh_control(action="continue") to resume.'
     case 'tool_error':
@@ -541,6 +541,69 @@ function failureHint(category) {
     default:
       return 'This failure is retryable. Call dsh_control(action="continue") to resume the same session.'
   }
+}
+
+/**
+ * @param {readonly unknown[]} records
+ * @param {number | undefined} afterSeq
+ * @returns {unknown[]}
+ */
+export function filterRecordsAfterSeq(records, afterSeq) {
+  const list = Array.isArray(records) ? records : []
+  if (typeof afterSeq !== 'number') return list
+  return list.filter((record) => {
+    const seq = eventOf(record)?.seq
+    return typeof seq === 'number' && seq > afterSeq
+  })
+}
+
+/**
+ * Extract the latest tool call in the active turn when a session is waiting on
+ * human approval or a question, so the orchestrator can decide whether to pause
+ * for the user or cancel a redundant probe.
+ *
+ * @param {readonly unknown[]} records
+ * @param {readonly unknown[]} pendingInput
+ * @returns {{ kind: string, tool_name: string, call_id: string | null, arguments: string, seq: number | null, time: string | null } | null}
+ */
+export function extractPendingContext(records, pendingInput) {
+  if (!Array.isArray(pendingInput) || pendingInput.length === 0) return null
+  const list = Array.isArray(records) ? records : []
+  const kind = typeof pendingInput[0] === 'string' ? pendingInput[0] : 'other'
+
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const header = recordHeader(list[index])
+    if (header === null) continue
+    if (header.type === 'turn/start') break
+    if (header.type === 'tool/call') {
+      const raw = typeof header.data.arguments === 'string'
+        ? header.data.arguments
+        : safeJson(header.data.arguments ?? {})
+      return {
+        kind,
+        tool_name: typeof header.data.name === 'string' ? header.data.name : 'unknown',
+        call_id: typeof header.data.callId === 'string' ? header.data.callId : null,
+        arguments: clip(raw, 400),
+        seq: header.seq,
+        time: header.time,
+      }
+    }
+    if (header.type === 'assistant/message') {
+      const calls = toolCallsOf(isObject(header.data.message) ? header.data.message : {})
+      if (calls.length > 0) {
+        const last = calls[calls.length - 1]
+        return {
+          kind,
+          tool_name: last.name,
+          call_id: last.call_id,
+          arguments: last.arguments,
+          seq: header.seq,
+          time: header.time,
+        }
+      }
+    }
+  }
+  return null
 }
 
 /**
@@ -585,13 +648,15 @@ export function compactWait(value, options = {}) {
   const reason = typeof wait.reason === 'string' ? wait.reason : 'timeout'
   const usage = aggregateUsage(records.map((record) => usageOf(record)))
   const queue = Array.isArray(state.queue) ? state.queue : []
+  const pendingInput = Array.isArray(state.pendingInput) ? state.pendingInput : []
 
   return {
     reason,
     cursor: typeof state.cursor === 'number' ? state.cursor : null,
     active: state.active === true,
     running: state.running === true,
-    pending_input: Array.isArray(state.pendingInput) ? state.pendingInput : [],
+    pending_input: pendingInput,
+    pending_context: extractPendingContext(chronological, pendingInput),
     queue_length: queue.length,
     message_count: records.length,
     latest_seq: reply.seq,
@@ -615,7 +680,7 @@ function waitHint(reason) {
     case 'idle':
       return 'The turn is idle. Use dsh_inspect(view="summary") or view="diff" to verify the result before reporting success.'
     case 'input-required':
-      return 'The session needs a human in the dsh web UI (approval or question). Ask the user to respond there, then call dsh_wait again.'
+      return 'The session needs a human in the dsh UI (approval or question). Ask the user to respond there, then call dsh_wait again.'
     default:
       return 'No assistant message arrived before the timeout. The turn may still be running; call dsh_wait again with the returned cursor or check dsh_inspect(view="summary").'
   }

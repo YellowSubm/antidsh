@@ -32,7 +32,7 @@ export function isCompatibleProtocolVersion(value) {
 
 export const SERVER_INFO = Object.freeze({
   name: 'dsh-antidsh-mcp',
-  version: '0.2.0',
+  version: '0.3.0',
 })
 
 /**
@@ -41,11 +41,10 @@ export const SERVER_INFO = Object.freeze({
  * the intended order of use rather than repeating tool descriptions.
  */
 export const INSTRUCTIONS = [
-  'Reuse a live session with dsh_session(list) before creating one.',
-  'dsh_send queues or steers work, dsh_wait waits for the next assistant reply,',
-  'dsh_inspect reads summaries, events, or git diffs progressively, and dsh_control cancels,',
-  'continues, or edits the queue. If a wait reports input-required, ask the human to approve',
-  'or answer in the dsh web UI.',
+  'Reuse a live session with dsh_session(list) before creating one; check dsh_session(catalog) and use create/configure for model or permission_preset (including auto).',
+  'dsh_send queues or steers work, dsh_wait watches one or multiple sessions (session_ids) for idle or input-required,',
+  'dsh_inspect reads incremental summaries (after_seq), events, or git diffs progressively, and dsh_control cancels, continues, or edits the queue.',
+  'If a wait reports input-required, check pending_context and ask the human to respond in the dsh UI.',
 ].join(' ')
 
 /** JSON-RPC 2.0 error codes used by this server (plus the reserved server error range). */

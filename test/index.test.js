@@ -12,8 +12,9 @@ test('the plugin declares the expected identity and injection', () => {
   assert.deepEqual(inject, ['webServer', 'sessionController'])
 })
 
-test('createTools keeps the five advertised tools', () => {
-  const tools = createTools({})
+test('createTools keeps the five advertised tools and wires permissionPresets', () => {
+  let receivedPresets = null
+  const tools = createTools({}, { permissionPresets: () => receivedPresets })
   assert.deepEqual(tools.map((tool) => tool.name), [
     'dsh_session',
     'dsh_send',
@@ -21,6 +22,10 @@ test('createTools keeps the five advertised tools', () => {
     'dsh_inspect',
     'dsh_control',
   ])
+  const sessionTool = tools[0]
+  assert.match(sessionTool.description, /Permission preset configuration is unavailable/)
+  receivedPresets = { names: ['workspace-write', 'auto'], setPreset() {} }
+  assert.match(sessionTool.description, /"auto" \(Auto Review\)/)
 })
 
 test('Config applies defaults for an empty config object', () => {

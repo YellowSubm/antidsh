@@ -21,7 +21,7 @@ import {
 
 const ACTIONS = ['cancel', 'continue', 'queue_edit', 'queue_remove', 'queue_steer']
 const ALLOWED_KEYS = ['session_id', 'action', 'item_id', 'text']
-const WEB_HINT = 'Approvals, questions, and model changes are human actions in the dsh web UI.'
+const WEB_HINT = 'Approvals, questions, and model changes are human actions in the dsh UI.'
 
 /**
  * @param {any} controller
@@ -33,7 +33,7 @@ export function createControlTool(controller) {
     description: [
       'Control a dsh session: cancel the running turn, continue after a pause, or edit/remove/steer a queued item.',
       'queue_* actions require item_id from dsh_inspect(summary).queue; queue_edit also requires text.',
-      'Approvals and questions cannot be answered here: ask the human to use the dsh web UI.',
+      'Approvals and questions cannot be answered here: ask the human to use the dsh UI.',
     ].join(' '),
     inputSchema: {
       type: 'object',

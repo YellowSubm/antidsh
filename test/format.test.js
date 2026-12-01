@@ -7,6 +7,8 @@ import {
   blocksText,
   compactWait,
   extractFailure,
+  extractPendingContext,
+  filterRecordsAfterSeq,
   selectAssistantReply,
   summarizeEvent,
   toolCallsOf,
@@ -300,4 +302,26 @@ test('compactWait reports the reply kind and a structured failure', () => {
   assert.equal(compact.latest_reply_kind, 'progress')
   assert.equal(compact.latest_seq, 8)
   assert.equal(compact.failure.category, 'service')
+})
+
+test('filterRecordsAfterSeq retains only events strictly after cursor', () => {
+  const list = [assistant(4, 'old'), assistant(5, 'mid'), assistant(6, 'new')]
+  assert.deepEqual(filterRecordsAfterSeq(list, undefined).length, 3)
+  assert.deepEqual(filterRecordsAfterSeq(list, 4).map((r) => r.event.seq), [5, 6])
+  assert.deepEqual(filterRecordsAfterSeq(list, 6), [])
+})
+
+test('extractPendingContext captures the latest active-turn tool call for pending input', () => {
+  const records = [
+    { type: 'event', event: { type: 'turn/start', seq: 10, time: 1000, data: { turn: 2 } } },
+    assistant(11, 'checking', { content: [{ type: 'tool-call', id: 'tc1', name: 'shell', arguments: { cmd: 'rm -rf tmp' } }] }),
+    { type: 'event', event: { type: 'tool/call', seq: 12, time: 1002, data: { turn: 2, callId: 'tc1', name: 'shell', arguments: { cmd: 'rm -rf tmp' } } } },
+  ]
+  const ctx = extractPendingContext(records, ['approval'])
+  assert.equal(ctx.kind, 'approval')
+  assert.equal(ctx.tool_name, 'shell')
+  assert.equal(ctx.call_id, 'tc1')
+  assert.equal(ctx.seq, 12)
+  assert.match(ctx.arguments, /rm -rf tmp/)
+  assert.equal(extractPendingContext(records, []), null)
 })

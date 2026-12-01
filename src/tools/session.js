@@ -1,18 +1,20 @@
 /**
- * `dsh_session` — discovery and lifecycle of live dsh sessions.
+ * `dsh_session` — discovery, lifecycle, and runtime configuration of live dsh sessions.
  *
  * Listing is deliberately the recommended first call: a warm session already
- * owns a browser tab, working directory, and conversation state, so reusing it
+ * owns a working directory, prompt cache, and conversation state, so reusing it
  * is cheaper and more observable than creating a fresh one.
  */
 
-import { isAbsolute, win32 } from 'node:path'
+import { readFileSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join, resolve, win32 } from 'node:path'
 
 import { isObject } from '../protocol.js'
 import {
   assertAllowedKeys,
   argumentsOf,
   invalidArgument,
+  readBoolean,
   readEnum,
   readInteger,
   readOptionalString,
@@ -22,7 +24,7 @@ import {
 } from './args.js'
 import { toIso } from '../format.js'
 
-const ACTIONS = ['list', 'search', 'create', 'workspaces', 'rename', 'fork']
+const ACTIONS = ['list', 'search', 'create', 'configure', 'catalog', 'workspaces', 'rename', 'fork']
 
 const ALLOWED_KEYS = [
   'action',
@@ -33,18 +35,23 @@ const ALLOWED_KEYS = [
   'session_id',
   'at_seq',
   'limit',
+  'running_only',
+  'permission_preset',
+  'provider',
+  'model',
+  'reasoning_effort',
 ]
 
 /**
- * @param {{ list: Function, search: Function, create: Function, rename: Function, fork: Function }} controller
- * @param {{ workspaceController?: () => any, workspaceRegistry?: () => any }} [services]
+ * @param {{ list: Function, search: Function, create: Function, rename: Function, fork: Function, state?: Function, selectModel?: Function, modelCatalog?: Function, resolveAgent?: Function }} controller
+ * @param {{ workspaceController?: () => any, workspaceRegistry?: () => any, permissionPresets?: () => any }} [services]
  * @returns {import('../protocol.js').ToolDefinition}
  */
 export function createSessionTool(controller, services = {}) {
   return {
     name: 'dsh_session',
     get description() {
-      return sessionDescription(services)
+      return sessionDescription(services, controller)
     },
     inputSchema: {
       type: 'object',
@@ -52,7 +59,7 @@ export function createSessionTool(controller, services = {}) {
         action: {
           type: 'string',
           enum: ACTIONS,
-          description: 'list (default) | search | create | workspaces | rename | fork',
+          description: 'list (default) | search | create | configure | catalog | workspaces | rename | fork',
         },
         query: {
           type: 'string',
@@ -64,7 +71,11 @@ export function createSessionTool(controller, services = {}) {
         },
         workspace_id: {
           type: 'string',
-          description: 'dsh workspace id for action="create". Mutually exclusive with cwd.',
+          description: 'Filter for action="list", or target Workspace for action="create" (mutually exclusive with cwd).',
+        },
+        running_only: {
+          type: 'boolean',
+          description: 'Optional filter for action="list": return only currently running sessions.',
         },
         title: {
           type: 'string',
@@ -72,7 +83,23 @@ export function createSessionTool(controller, services = {}) {
         },
         session_id: {
           type: 'string',
-          description: 'Target session for rename or fork.',
+          description: 'Target session for configure, rename, or fork.',
+        },
+        permission_preset: {
+          type: 'string',
+          description: 'Permission preset for create or configure (e.g. "auto", "workspace-write", "danger-full-access").',
+        },
+        provider: {
+          type: 'string',
+          description: 'Optional model provider id for create or configure (inferred from catalog if unique for model).',
+        },
+        model: {
+          type: 'string',
+          description: 'Model id for create or configure.',
+        },
+        reasoning_effort: {
+          type: 'string',
+          description: 'Optional reasoning effort level when setting model.',
         },
         at_seq: {
           type: 'integer',
@@ -98,11 +125,15 @@ export function createSessionTool(controller, services = {}) {
 
       switch (action) {
         case 'list':
-          return listSessions(controller, signal, limit, services)
+          return listSessions(controller, args, signal, limit, services)
         case 'search':
           return searchSessions(controller, args, signal, limit)
         case 'create':
           return createSession(controller, args, services)
+        case 'configure':
+          return configureSession(controller, args, services)
+        case 'catalog':
+          return catalogCapabilities(controller, services)
         case 'workspaces':
           return listWorkspaces(services)
         case 'rename':
@@ -117,21 +148,28 @@ export function createSessionTool(controller, services = {}) {
 }
 
 /**
- * Optional Workspace services can arrive after this plugin starts; read them
- * on every tools/list instead of freezing the description at construction.
+ * Optional Workspace and permission services can arrive after this plugin starts;
+ * read them on every tools/list instead of freezing the description at construction.
  *
- * @param {{ workspaceController?: () => any, workspaceRegistry?: () => any }} services
+ * @param {{ workspaceController?: () => any, workspaceRegistry?: () => any, permissionPresets?: () => any }} services
+ * @param {any} controller
  * @returns {string}
  */
-function sessionDescription(services) {
+function sessionDescription(services, controller) {
   const workspaceController = serviceOf(services.workspaceController)
   const workspaceRegistry = serviceOf(services.workspaceRegistry)
+  const permissionPresets = serviceOf(services.permissionPresets)
   const canBind = isObject(workspaceController) && typeof workspaceController.create === 'function'
   const canList = isObject(workspaceRegistry) && typeof workspaceRegistry.list === 'function'
+  const canConfigurePermissions = isObject(permissionPresets) && typeof permissionPresets.setPreset === 'function'
+  const hasAutoPreset = canConfigurePermissions && Array.isArray(permissionPresets.names)
+    && permissionPresets.names.includes('auto')
+  const canSelectModel = typeof controller?.selectModel === 'function'
+
   return [
     canList
-      ? 'List, search, create, rename, or fork dsh sessions, and list registered Workspaces.'
-      : 'List, search, create, rename, or fork dsh sessions.',
+      ? 'List, search, create, configure, rename, or fork dsh sessions, inspect model/permission catalogs, and list registered Workspaces.'
+      : 'List, search, create, configure, rename, or fork dsh sessions, and inspect model/permission catalogs.',
     'Call action="list" first and reuse a running or recent session instead of creating a duplicate.',
     canBind
       ? 'action="create" with cwd binds the session to the Workspace for that directory.'
@@ -139,22 +177,35 @@ function sessionDescription(services) {
     canList
       ? 'action="workspaces" lists Workspace id, title, path, and session count.'
       : 'Workspace listing is unavailable on this host.',
+    canConfigurePermissions
+      ? (hasAutoPreset
+          ? 'permission_preset supports live presets including "auto" (Auto Review) in create and configure.'
+          : 'permission_preset can be configured in create and configure.')
+      : 'Permission preset configuration is unavailable on this host.',
+    canSelectModel
+      ? 'action="catalog" lists available permission presets and models.'
+      : 'Model catalog selection is unavailable on this host.',
     'Every listed session_id can be used with dsh_send, dsh_wait, dsh_inspect, and dsh_control.',
   ].join(' ')
 }
 
 /**
  * @param {any} controller
+ * @param {Record<string, unknown>} args
  * @param {AbortSignal} signal
  * @param {number} limit
- * @param {{ workspaceController?: () => any, workspaceRegistry?: () => any }} services
- * @returns {Promise<Record<string, unknown>>}
+ * @param {{ workspaceRegistry?: () => any }} services
+ * @returns {Promise<Array<Record<string, unknown>>>}
  */
-async function listSessions(controller, signal, limit, services) {
+async function listSessions(controller, args, signal, limit, services) {
+  const workspaceIdFilter = readOptionalString(args, 'workspace_id', { maxLength: 512 })
+  const runningOnly = readBoolean(args, 'running_only', false)
+
   const value = await controller.list({}, signal)
   const items = isObject(value) && Array.isArray(value.items) ? value.items : []
   const index = workspaceIndex(serviceOf(services.workspaceRegistry))
-  const rows = items
+
+  const mapped = items
     .map((item) => {
       const summary = isObject(item) ? item : {}
       const sessionId = typeof summary.sessionId === 'string' ? summary.sessionId : null
@@ -165,6 +216,7 @@ async function listSessions(controller, signal, limit, services) {
         cwd: typeof summary.cwd === 'string' ? summary.cwd : null,
         workspace_id: workspace?.workspaceId ?? null,
         workspace_title: workspace?.title ?? null,
+        permission_preset: permissionPresetOf(summary),
         running: summary.running === true,
         agent_available: summary.agentAvailable === true,
         updated_at: toIso(summary.updatedAt),
@@ -172,11 +224,31 @@ async function listSessions(controller, signal, limit, services) {
         _updatedAt: typeof summary.updatedAt === 'number' ? summary.updatedAt : 0,
       }
     })
+    .filter((row) => {
+      if (workspaceIdFilter !== undefined && row.workspace_id !== workspaceIdFilter) return false
+      if (runningOnly && !row.running) return false
+      return true
+    })
     .sort((left, right) => right._updatedAt - left._updatedAt)
     .slice(0, limit)
     .map(({ _updatedAt, ...row }) => row)
 
-  return rows
+  if (typeof controller.state === 'function') {
+    await Promise.all(mapped.map(async (row) => {
+      if (!row.running || typeof row.session_id !== 'string') {
+        row.pending_input = []
+        return
+      }
+      try {
+        const state = await controller.state({ sessionId: row.session_id }, signal)
+        row.pending_input = isObject(state) && Array.isArray(state.pendingInput) ? state.pendingInput : []
+      } catch {
+        row.pending_input = []
+      }
+    }))
+  }
+
+  return mapped
 }
 
 /**
@@ -211,13 +283,14 @@ async function searchSessions(controller, args, signal, limit) {
 /**
  * @param {any} controller
  * @param {Record<string, unknown>} args
- * @param {{ workspaceController?: () => any, workspaceRegistry?: () => any }} services
+ * @param {{ workspaceController?: () => any, workspaceRegistry?: () => any, permissionPresets?: () => any }} services
  * @returns {Promise<Record<string, unknown>>}
  */
 async function createSession(controller, args, services) {
   const cwd = readOptionalString(args, 'cwd', { maxLength: 4096 })
   const requestedWorkspaceId = readOptionalString(args, 'workspace_id', { maxLength: 512 })
   const title = readText(args, 'title', { maxLength: 500 })
+  const config = readConfigInputs(args)
 
   if (cwd !== undefined && requestedWorkspaceId !== undefined) {
     throw invalidArgument('"cwd" and "workspace_id" are mutually exclusive')
@@ -226,11 +299,25 @@ async function createSession(controller, args, services) {
     throw invalidArgument('"cwd" must be an absolute path')
   }
 
+  const registry = serviceOf(services.workspaceRegistry)
+  const existingWorkspaces = listRegistryWorkspaces(registry)
+
   let workspaceId = requestedWorkspaceId
   let workspaceTitle = null
+  let resolvedCwd = cwd ?? null
   let workspaceCreated = false
+  let nestedParent = null
+
+  if (requestedWorkspaceId !== undefined) {
+    const existing = existingWorkspaces.find((ws) => ws.id === requestedWorkspaceId)
+    if (existing !== undefined) {
+      workspaceTitle = typeof existing.title === 'string' ? existing.title : null
+      resolvedCwd = typeof existing.path === 'string' ? existing.path : null
+    }
+  }
 
   if (cwd !== undefined) {
+    nestedParent = detectNestedWorkspace(cwd, existingWorkspaces)
     const workspaceController = serviceOf(services.workspaceController)
     if (isObject(workspaceController) && typeof workspaceController.create === 'function') {
       const value = await workspaceController.create({ path: cwd })
@@ -258,15 +345,202 @@ async function createSession(controller, args, services) {
     renamed = isObject(value) && typeof value.title === 'string' ? value.title : title
   }
 
-  return {
+  const appliedPermission = config.permissionPreset !== undefined
+    ? await applyPermissionPreset(controller, services, createdId, config.permissionPreset)
+    : undefined
+  const appliedModel = config.model !== undefined
+    ? await applyModelSelection(controller, createdId, config)
+    : undefined
+
+  /** @type {Record<string, unknown>} */
+  const response = {
     session_id: createdId,
     title: renamed,
-    cwd: cwd ?? null,
+    cwd: resolvedCwd,
     workspace_id: workspaceId ?? null,
     workspace_title: workspaceTitle,
     workspace_created: workspaceCreated,
     next: 'Send the first prompt with dsh_send(mode="queue"), then wait with dsh_wait.',
   }
+  if (appliedPermission !== undefined) response.permission_preset = appliedPermission
+  if (appliedModel !== undefined) response.model = appliedModel
+  if (workspaceCreated && nestedParent !== null) {
+    response.warning = `Created a separate Workspace for "${cwd}" inside existing Workspace "${nestedParent.title ?? nestedParent.id}". For parallel git worktrees, prefer creating the session with workspace_id="${nestedParent.id}" and specifying the worktree path in the prompt.`
+    response.suggested_workspace_id = nestedParent.id
+    response.suggested_workspace_title = nestedParent.title ?? null
+  }
+  return response
+}
+
+/**
+ * @param {any} controller
+ * @param {Record<string, unknown>} args
+ * @param {{ permissionPresets?: () => any }} services
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function configureSession(controller, args, services) {
+  const sessionId = readString(args, 'session_id', { required: true, maxLength: 512 })
+  const config = readConfigInputs(args)
+  if (config.permissionPreset === undefined && config.model === undefined) {
+    throw invalidArgument('action="configure" requires "permission_preset" and/or "model"')
+  }
+
+  const appliedPermission = config.permissionPreset !== undefined
+    ? await applyPermissionPreset(controller, services, sessionId, config.permissionPreset)
+    : undefined
+  const appliedModel = config.model !== undefined
+    ? await applyModelSelection(controller, sessionId, config)
+    : undefined
+
+  /** @type {Record<string, unknown>} */
+  const result = { session_id: sessionId }
+  if (appliedPermission !== undefined) result.permission_preset = appliedPermission
+  if (appliedModel !== undefined) result.model = appliedModel
+  return result
+}
+
+/**
+ * @param {any} controller
+ * @param {{ permissionPresets?: () => any }} services
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function catalogCapabilities(controller, services) {
+  const permissionPresets = serviceOf(services.permissionPresets)
+  let permissions = {
+    available: false,
+    default_preset: null,
+    auto_available: false,
+    options: [],
+  }
+  if (isObject(permissionPresets) && typeof permissionPresets.catalog === 'function') {
+    const raw = permissionPresets.catalog()
+    const options = isObject(raw) && Array.isArray(raw.options)
+      ? raw.options.map((opt) => ({
+          value: opt.value,
+          name: opt.name ?? opt.value,
+          ...(typeof opt.description === 'string' ? { description: opt.description } : {}),
+        }))
+      : []
+    permissions = {
+      available: true,
+      default_preset: isObject(raw) && typeof raw.defaultPreset === 'string' ? raw.defaultPreset : null,
+      auto_available: options.some((opt) => opt.value === 'auto'),
+      options,
+    }
+  }
+
+  let models = {
+    available: false,
+    default_selection: null,
+    groups: [],
+  }
+  if (typeof controller?.modelCatalog === 'function') {
+    try {
+      const raw = await controller.modelCatalog()
+      const groups = isObject(raw) && Array.isArray(raw.groups)
+        ? raw.groups.map((group) => ({
+            provider: group.id,
+            name: group.name ?? group.id,
+            models: Array.isArray(group.models)
+              ? group.models.map((m) => ({
+                  id: m.id,
+                  name: m.name ?? m.id,
+                  ...(m.reasoning?.efforts ? { reasoning_efforts: m.reasoning.efforts } : {}),
+                  ...(m.reasoning?.defaultEffort ? { default_reasoning_effort: m.reasoning.defaultEffort } : {}),
+                }))
+              : [],
+          }))
+        : []
+      models = {
+        available: true,
+        default_selection: isObject(raw) ? (raw.defaultSelection ?? null) : null,
+        groups,
+      }
+    } catch {
+      models = { available: false, default_selection: null, groups: [] }
+    }
+  }
+
+  return { permissions, models }
+}
+
+/**
+ * @param {Record<string, unknown>} args
+ * @returns {{ permissionPreset: string | undefined, provider: string | undefined, model: string | undefined, reasoningEffort: string | undefined }}
+ */
+function readConfigInputs(args) {
+  const permissionPreset = readOptionalString(args, 'permission_preset', { maxLength: 128 })
+  const provider = readOptionalString(args, 'provider', { maxLength: 128 })
+  const model = readOptionalString(args, 'model', { maxLength: 256 })
+  const reasoningEffort = readOptionalString(args, 'reasoning_effort', { maxLength: 64 })
+  if ((provider !== undefined || reasoningEffort !== undefined) && model === undefined) {
+    throw invalidArgument('"model" is required when "provider" or "reasoning_effort" is specified')
+  }
+  return { permissionPreset, provider, model, reasoningEffort }
+}
+
+/**
+ * @param {any} controller
+ * @param {{ permissionPresets?: () => any }} services
+ * @param {string} sessionId
+ * @param {string} preset
+ * @returns {Promise<string>}
+ */
+async function applyPermissionPreset(controller, services, sessionId, preset) {
+  const permissionPresets = serviceOf(services.permissionPresets)
+  if (!isObject(permissionPresets) || typeof permissionPresets.setPreset !== 'function') {
+    throw new Error('Permission preset service is unavailable on this host')
+  }
+  if (typeof controller?.resolveAgent === 'function') {
+    const resolved = await controller.resolveAgent(sessionId)
+    if (isObject(resolved) && resolved.error !== undefined) {
+      throw resolved.error instanceof Error ? resolved.error : new Error(String(resolved.error?.message ?? 'Failed to attach session'))
+    }
+  }
+  const result = await permissionPresets.setPreset({ sessionId, preset })
+  return isObject(result) && typeof result.currentValue === 'string' ? result.currentValue : preset
+}
+
+/**
+ * @param {any} controller
+ * @param {string} sessionId
+ * @param {{ provider?: string, model?: string, reasoningEffort?: string }} config
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function applyModelSelection(controller, sessionId, config) {
+  if (typeof controller?.selectModel !== 'function') {
+    throw new Error('Model selection is unavailable on this host')
+  }
+  let provider = config.provider
+  if (provider === undefined) {
+    if (typeof controller.modelCatalog !== 'function') {
+      throw invalidArgument('"provider" is required when modelCatalog is unavailable')
+    }
+    const catalog = await controller.modelCatalog()
+    const groups = isObject(catalog) && Array.isArray(catalog.groups) ? catalog.groups : []
+    const matches = groups
+      .filter((group) => Array.isArray(group.models) && group.models.some((m) => m.id === config.model))
+      .map((group) => group.id)
+    if (matches.length === 0) {
+      throw invalidArgument(`model "${config.model}" was not found in modelCatalog; specify "provider" explicitly`)
+    }
+    if (matches.length > 1) {
+      throw invalidArgument(`model "${config.model}" exists under multiple providers (${matches.join(', ')}); specify "provider" explicitly`)
+    }
+    provider = matches[0]
+  }
+
+  /** @type {Record<string, unknown>} */
+  const request = { sessionId, provider, model: config.model }
+  if (config.reasoningEffort !== undefined) request.reasoningEffort = config.reasoningEffort
+  const value = await controller.selectModel(request)
+  return isObject(value) && isObject(value.selected)
+    ? value.selected
+    : {
+        provider,
+        model: config.model,
+        ...(config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
+      }
 }
 
 /**
@@ -274,23 +548,86 @@ async function createSession(controller, args, services) {
  * @returns {{ workspaces: Array<Record<string, unknown>>, count: number }}
  */
 function listWorkspaces(services) {
-  const registry = serviceOf(services.workspaceRegistry)
-  const rows = []
-  if (isObject(registry) && typeof registry.list === 'function') {
-    const workspaces = registry.list()
-    if (Array.isArray(workspaces)) {
-      for (const workspace of workspaces) {
-        if (!isObject(workspace)) continue
-        rows.push({
-          workspace_id: typeof workspace.id === 'string' ? workspace.id : null,
-          title: typeof workspace.title === 'string' ? workspace.title : null,
-          path: typeof workspace.path === 'string' ? workspace.path : null,
-          session_count: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.length : 0,
-        })
-      }
+  const workspaces = listRegistryWorkspaces(serviceOf(services.workspaceRegistry))
+  const rows = workspaces.map((workspace) => ({
+    workspace_id: typeof workspace.id === 'string' ? workspace.id : null,
+    title: typeof workspace.title === 'string' ? workspace.title : null,
+    path: typeof workspace.path === 'string' ? workspace.path : null,
+    session_count: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.length : 0,
+  }))
+  return { workspaces: rows, count: rows.length }
+}
+
+/**
+ * @param {any} registry
+ * @returns {Array<Record<string, any>>}
+ */
+function listRegistryWorkspaces(registry) {
+  if (!isObject(registry) || typeof registry.list !== 'function') return []
+  const workspaces = registry.list()
+  return Array.isArray(workspaces) ? workspaces.filter((ws) => isObject(ws)) : []
+}
+
+/**
+ * Detect whether `cwd` is a subdirectory of an existing Workspace or a linked
+ * git worktree whose parent repo already belongs to an existing Workspace.
+ *
+ * @param {string} cwd
+ * @param {readonly Record<string, any>[]} workspaces
+ * @returns {{ id: string, title: string | null, path: string } | null}
+ */
+function detectNestedWorkspace(cwd, workspaces) {
+  if (workspaces.length === 0) return null
+  const normalizedCwd = normalizePathForCompare(cwd)
+  const gitRoot = linkedWorktreeMainRoot(cwd)
+  const normalizedGitRoot = gitRoot === null ? null : normalizePathForCompare(gitRoot)
+
+  for (const workspace of workspaces) {
+    if (typeof workspace.id !== 'string' || typeof workspace.path !== 'string') continue
+    const wsNorm = normalizePathForCompare(workspace.path)
+    if (wsNorm === normalizedCwd) return null
+    if (normalizedCwd.startsWith(`${wsNorm}/`)) {
+      return { id: workspace.id, title: typeof workspace.title === 'string' ? workspace.title : null, path: workspace.path }
+    }
+    if (normalizedGitRoot !== null && (normalizedGitRoot === wsNorm || normalizedGitRoot.startsWith(`${wsNorm}/`) || wsNorm.startsWith(`${normalizedGitRoot}/`))) {
+      return { id: workspace.id, title: typeof workspace.title === 'string' ? workspace.title : null, path: workspace.path }
     }
   }
-  return { workspaces: rows, count: rows.length }
+  return null
+}
+
+/**
+ * @param {string} cwd
+ * @returns {string | null}
+ */
+function linkedWorktreeMainRoot(cwd) {
+  try {
+    const dotGit = join(cwd, '.git')
+    if (!statSync(dotGit).isFile()) return null
+    const content = readFileSync(dotGit, 'utf8')
+    const match = content.match(/^gitdir:\s*(.+)$/m)
+    if (!match) return null
+    const resolvedGitDir = resolve(cwd, match[1].trim())
+    const normalized = resolvedGitDir.replaceAll('\\', '/')
+    const marker = '/.git/worktrees/'
+    const idx = normalized.toLowerCase().lastIndexOf(marker)
+    if (idx <= 0) return null
+    return dirname(dirname(normalized.slice(0, idx + '/.git'.length)))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * @param {string} targetPath
+ * @returns {string}
+ */
+function normalizePathForCompare(targetPath) {
+  let normalized = targetPath.replaceAll('\\', '/').replace(/\/+$/, '')
+  if (/^[A-Za-z]:/.test(normalized)) {
+    normalized = normalized.toLowerCase()
+  }
+  return normalized
 }
 
 /**
@@ -299,11 +636,8 @@ function listWorkspaces(services) {
  */
 function workspaceIndex(registry) {
   const index = new Map()
-  if (!isObject(registry) || typeof registry.list !== 'function') return index
-  const workspaces = registry.list()
-  if (!Array.isArray(workspaces)) return index
-  for (const workspace of workspaces) {
-    if (!isObject(workspace) || !Array.isArray(workspace.sessionIds)) continue
+  for (const workspace of listRegistryWorkspaces(registry)) {
+    if (!Array.isArray(workspace.sessionIds)) continue
     const entry = {
       workspaceId: typeof workspace.id === 'string' ? workspace.id : null,
       title: typeof workspace.title === 'string' ? workspace.title : null,
@@ -370,6 +704,19 @@ function titleOf(summary) {
     if (typeof title === 'string' && title.length > 0) return title
   }
   return undefined
+}
+
+/**
+ * @param {Record<string, unknown>} summary
+ * @returns {string | null}
+ */
+function permissionPresetOf(summary) {
+  const projections = summary.projections
+  if (isObject(projections) && isObject(projections.values) && isObject(projections.values.permissions)) {
+    const value = projections.values.permissions.currentValue
+    if (typeof value === 'string' && value.length > 0) return value
+  }
+  return null
 }
 
 /**

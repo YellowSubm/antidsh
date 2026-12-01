@@ -298,3 +298,161 @@ test('dsh_session description reflects Workspace services that start later', () 
   assert.match(tool.description, /action="workspaces" lists/)
   assert.doesNotMatch(tool.description, /Workspace listing is unavailable/)
 })
+
+test('dsh_session list filters by workspace_id and running_only and reports permission_preset and pending_input', async () => {
+  const { controller } = makeController({
+    list: {
+      items: [
+        {
+          sessionId: 's-1',
+          updatedAt: 3_000,
+          running: true,
+          agentAvailable: true,
+          cwd: 'F:/repo',
+          projections: { kind: 'cached', asOfSeq: 12, values: { title: 'One', permissions: { currentValue: 'auto' } } },
+        },
+        {
+          sessionId: 's-2',
+          updatedAt: 2_000,
+          running: false,
+          agentAvailable: true,
+          cwd: 'F:/repo',
+          projections: { kind: 'cached', asOfSeq: 8, values: { title: 'Two', permissions: { currentValue: 'workspace-write' } } },
+        },
+        {
+          sessionId: 's-3',
+          updatedAt: 1_000,
+          running: true,
+          agentAvailable: true,
+          cwd: 'F:/other',
+          projections: { kind: 'cached', asOfSeq: 4, values: { title: 'Three' } },
+        },
+      ],
+    },
+  })
+  controller.state = async ({ sessionId }) => ({
+    cursor: 12,
+    active: true,
+    running: true,
+    pendingInput: sessionId === 's-1' ? ['approval'] : [],
+  })
+
+  const registry = {
+    list: () => [
+      { id: 'ws-main', title: 'Main', path: 'F:/repo', sessionIds: ['s-1', 's-2'] },
+      { id: 'ws-other', title: 'Other', path: 'F:/other', sessionIds: ['s-3'] },
+    ],
+  }
+
+  const tool = createSessionTool(controller, { workspaceRegistry: () => registry })
+  const rows = await tool.handler({ action: 'list', workspace_id: 'ws-main', running_only: true })
+
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].session_id, 's-1')
+  assert.equal(rows[0].permission_preset, 'auto')
+  assert.deepEqual(rows[0].pending_input, ['approval'])
+})
+
+test('dsh_session create with workspace_id populates workspace_title and cwd, and warns on nested worktree cwd', async () => {
+  const { controller } = makeController()
+  const registry = {
+    list: () => [{ id: 'ws-main', title: 'MainRepo', path: 'F:/app/repo', sessionIds: [] }],
+  }
+  const toolWithRegistry = createSessionTool(controller, {
+    workspaceRegistry: () => registry,
+    workspaceController: () => ({
+      async create(request) {
+        return {
+          workspace: { workspaceId: 'ws-nested', title: 'worktree-1', path: request.path, sessionIds: [] },
+          created: true,
+        }
+      },
+    }),
+  })
+
+  const byWs = await toolWithRegistry.handler({ action: 'create', workspace_id: 'ws-main' })
+  assert.equal(byWs.workspace_id, 'ws-main')
+  assert.equal(byWs.workspace_title, 'MainRepo')
+  assert.equal(byWs.cwd, 'F:/app/repo')
+
+  const nested = await toolWithRegistry.handler({ action: 'create', cwd: 'F:/app/repo/.worktree-1' })
+  assert.equal(nested.workspace_created, true)
+  assert.equal(nested.suggested_workspace_id, 'ws-main')
+  assert.equal(nested.suggested_workspace_title, 'MainRepo')
+  assert.match(nested.warning, /workspace_id="ws-main"/)
+})
+
+test('dsh_session supports catalog, create with auto preset/model, and configure on existing sessions', async () => {
+  const { controller, calls } = makeController()
+  const presetCalls = []
+  controller.resolveAgent = async (sessionId) => {
+    calls.push(['resolveAgent', sessionId])
+    return { agent: { id: sessionId } }
+  }
+  controller.modelCatalog = async () => ({
+    defaultSelection: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    groups: [
+      {
+        id: 'deepseek-account',
+        name: 'DeepSeek',
+        models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', reasoning: { efforts: ['low', 'max'], defaultEffort: 'max' } }],
+      },
+    ],
+  })
+  controller.selectModel = async (req) => {
+    calls.push(['selectModel', req])
+    return { selected: { provider: req.provider, model: req.model, ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}) } }
+  }
+
+  const permissionPresets = {
+    names: ['workspace-write', 'danger-full-access', 'auto'],
+    catalog: () => ({
+      defaultPreset: 'workspace-write',
+      options: [
+        { value: 'workspace-write', name: 'Workspace Write' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    }),
+    setPreset: (req) => {
+      presetCalls.push(req)
+      return { currentValue: req.preset }
+    },
+  }
+
+  const tool = createSessionTool(controller, { permissionPresets: () => permissionPresets })
+  assert.match(tool.description, /"auto" \(Auto Review\)/)
+
+  const cat = await tool.handler({ action: 'catalog' })
+  assert.equal(cat.permissions.auto_available, true)
+  assert.equal(cat.permissions.default_preset, 'workspace-write')
+  assert.equal(cat.models.groups[0].models[0].id, 'deepseek-flash')
+
+  const created = await tool.handler({
+    action: 'create',
+    cwd: 'F:/work',
+    permission_preset: 'auto',
+    model: 'deepseek-flash',
+    reasoning_effort: 'high',
+  })
+  assert.equal(created.permission_preset, 'auto')
+  assert.deepEqual(created.model, { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' })
+  assert.deepEqual(presetCalls[0], { sessionId: 'created-1', preset: 'auto' })
+
+  const configured = await tool.handler({
+    action: 'configure',
+    session_id: 's-existing',
+    permission_preset: 'auto',
+  })
+  assert.equal(configured.permission_preset, 'auto')
+  assert.ok(calls.some(([name, id]) => name === 'resolveAgent' && id === 's-existing'))
+  assert.deepEqual(presetCalls[1], { sessionId: 's-existing', preset: 'auto' })
+
+  await assert.rejects(
+    () => tool.handler({ action: 'configure', session_id: 's-existing' }),
+    (error) => error.code === -32602 && /requires "permission_preset" and\/or "model"/.test(error.message),
+  )
+  await assert.rejects(
+    () => tool.handler({ action: 'create', cwd: 'F:/work', provider: 'deepseek-account' }),
+    (error) => error.code === -32602 && /"model" is required/.test(error.message),
+  )
+})

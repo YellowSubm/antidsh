@@ -24,7 +24,7 @@ import { compactWait } from '../format.js'
 
 const MODES = ['queue', 'steer']
 const ALLOWED_KEYS = ['session_id', 'prompt', 'mode', 'wait_ms']
-const WEB_HINT = 'Open the dsh web UI to watch or intervene; approvals and questions are answered there.'
+const WEB_HINT = 'Open the dsh UI to watch or intervene; approvals and questions are answered there.'
 
 /**
  * @param {any} controller

@@ -1,6 +1,6 @@
 {
   "name": "dsh-antidsh-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP server exposing the live DeepSeek Harness session control plane over Streamable HTTP.",
   "type": "module",
   "main": "./src/index.js",
@@ -28,7 +28,9 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js",
-    "test:watch": "node --test --watch test/*.test.js"
+    "test:unit": "node --test --test-isolation=none test/bridge.test.js test/consistency.test.js test/format.test.js test/git.test.js test/http-unit.test.js test/index.test.js test/protocol.test.js test/runtime.test.js test/security.test.js test/tools-inspect-control.test.js test/tools-send-wait.test.js test/tools-session.test.js test/watch.test.js",
+    "test:watch": "node --test --watch test/*.test.js",
+    "check": "npm run test:unit"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.1"

@@ -223,3 +223,105 @@ test('dsh_wait attaches a failure diagnosis from the just-ended turn', async () 
   assert.equal(result.failure.status, 502)
   assert.match(result.failure.hint, /continue/)
 })
+
+test('dsh_wait validates session_id vs session_ids exclusivity and cursor maps', async () => {
+  const tool = createWaitTool({ async wait() { throw new Error('must not be called') } })
+  await assert.rejects(
+    () => tool.handler({}),
+    (error) => error.code === -32602 && /either "session_id" or "session_ids"/.test(error.message),
+  )
+  await assert.rejects(
+    () => tool.handler({ session_id: 's1', session_ids: ['s2'] }),
+    (error) => error.code === -32602 && /mutually exclusive/.test(error.message),
+  )
+  await assert.rejects(
+    () => tool.handler({ session_ids: ['s1'], after_seq: 5 }),
+    (error) => error.code === -32602 && /after_cursors/.test(error.message),
+  )
+  await assert.rejects(
+    () => tool.handler({ session_ids: ['s1'], after_cursors: { s2: 5 } }),
+    (error) => error.code === -32602 && /unknown key "s2"/.test(error.message),
+  )
+})
+
+test('dsh_wait wait-any races multiple sessions, aborts siblings cleanly, and returns sibling snapshots', async () => {
+  const aborted = []
+  const requests = []
+  const controller = {
+    wait(request, signal) {
+      requests.push(request)
+      if (request.sessionId === 's1') {
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            aborted.push('s1')
+            reject(new DOMException('Aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }
+      return Promise.resolve(waitValue([assistantRecord(22, 'lane B done')], {
+        reason: 'idle',
+        state: { cursor: 22, active: true, running: false, queue: [], pendingInput: [] },
+      }))
+    },
+    async state(request) {
+      return { cursor: 9, active: true, running: true, queue: [], pendingInput: [] }
+    },
+  }
+
+  const tool = createWaitTool(controller)
+  const result = await tool.handler({
+    session_ids: ['s1', 's2', 's1'],
+    after_cursors: { s1: 5, s2: 20 },
+    timeout_ms: 5000,
+  })
+
+  assert.equal(requests.length, 2)
+  assert.equal(requests[0].afterSeq, 5)
+  assert.equal(requests[1].afterSeq, 20)
+  assert.deepEqual(aborted, ['s1'])
+  assert.equal(result.mode, 'any')
+  assert.equal(result.reason, 'idle')
+  assert.equal(result.triggered_session_id, 's2')
+  assert.equal(result.triggered.latest_text, 'lane B done')
+  assert.deepEqual(result.others, [
+    { session_id: 's1', active: true, running: true, cursor: 9, pending_input: [], ready: false },
+  ])
+})
+
+test('dsh_wait wait-any aggregates timeouts and enriches pending_context from events', async () => {
+  const controller = {
+    async wait(request) {
+      if (request.sessionId === 's-single') {
+        return waitValue([], {
+          reason: 'input-required',
+          state: { cursor: 14, active: true, running: true, queue: [], pendingInput: ['approval'] },
+        })
+      }
+      return waitValue([assistantRecord(request.sessionId === 'a' ? 3 : 4, `progress-${request.sessionId}`)], {
+        reason: 'timeout',
+        state: { cursor: 10, active: true, running: true, queue: [], pendingInput: [] },
+      })
+    },
+    async events() {
+      return {
+        records: [{
+          type: 'event',
+          event: { type: 'tool/call', seq: 14, time: 1_700_000_000_014, data: { turn: 1, callId: 'c1', name: 'run_shell', arguments: { cmd: 'git push' } } },
+        }],
+      }
+    },
+  }
+
+  const tool = createWaitTool(controller)
+  const timedOut = await tool.handler({ session_ids: ['a', 'b'], timeout_ms: 1000 })
+  assert.equal(timedOut.mode, 'any')
+  assert.equal(timedOut.reason, 'timeout')
+  assert.equal(timedOut.triggered_session_id, null)
+  assert.equal(timedOut.sessions.length, 2)
+  assert.equal(timedOut.sessions[0].latest_text, 'progress-a')
+
+  const gated = await tool.handler({ session_id: 's-single' })
+  assert.equal(gated.reason, 'input-required')
+  assert.equal(gated.pending_context.tool_name, 'run_shell')
+  assert.match(gated.pending_context.arguments, /git push/)
+})

@@ -218,6 +218,60 @@ test('dsh_inspect diff reports a session without cwd instead of "not found"', as
   assert.equal(inspected, false)
 })
 
+test('dsh_inspect summary supports after_seq filtering, permission_preset, and pending_context', async () => {
+  const { controller } = makeInspectController({
+    projections: {
+      kind: 'sequenced',
+      asOfSeq: 4,
+      values: {
+        title: 'Demo session',
+        modelSelection: { lastUsed: { provider: 'deepseek', model: 'deepseek-flash' } },
+        permissions: { currentValue: 'auto' },
+      },
+    },
+    events: {
+      cursor: 4,
+      hasMore: false,
+      records: [
+        record('user/message', 1, { message: { content: [{ type: 'text', text: 'build it' }] } }),
+        assistant(2, 'old reply', { inputTokens: 10, outputTokens: 2, cacheReadTokens: 30 }),
+        record('tool/call', 3, { turn: 1, step: 3, callId: 'c1', name: 'shell', arguments: { command: 'rm -rf tmp' } }),
+      ],
+    },
+  })
+
+  const tool = createInspectTool(controller)
+  const scoped = await tool.handler({ session_id: 's1', view: 'summary', after_seq: 2 })
+  assert.equal(scoped.permission_preset, 'auto')
+  assert.equal(scoped.events.after_seq, 2)
+  assert.equal(scoped.latest_reply.kind, 'none')
+  assert.equal(scoped.latest_reply.text, '')
+  assert.equal(scoped.usage.cache_hit_rate, 0.75)
+  assert.equal(scoped.pending_context.tool_name, 'shell')
+  assert.deepEqual(scoped.recent_steps.map((s) => s.seq), [3])
+})
+
+test('dsh_inspect diff honors an explicit cwd override for worktree workflows', async () => {
+  const { controller } = makeInspectController()
+  let inspected = null
+  const tool = createInspectTool(controller, {
+    async inspectGit(options) {
+      inspected = options
+      return { cwd: options.cwd, is_repo: true, status: ' M file.gd', diff_stat: '1 file changed' }
+    },
+  })
+  const result = await tool.handler({
+    session_id: 's1',
+    view: 'diff',
+    cwd: 'F:/repo/.worktree-1',
+    path: 'file.gd',
+  })
+
+  assert.equal(inspected.cwd, 'F:/repo/.worktree-1')
+  assert.equal(result.session_cwd, 'F:/repo')
+  assert.equal(result.cwd, 'F:/repo/.worktree-1')
+})
+
 function makeControlController(overrides = {}) {
   const calls = []
   const controller = {

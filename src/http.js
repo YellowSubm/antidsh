@@ -130,7 +130,7 @@ export function createMcpHandler(options) {
           warnedUnconfigured = true
           logger.warn(
             '[antidsh-mcp] no Bearer token configured: refusing every request with 503. '
-            + 'Set the plugin option "token" (or ANTIDSH_MCP_TOKEN) and restart dsh web. '
+            + 'Set the plugin option "token" (or ANTIDSH_MCP_TOKEN) and restart dsh. '
             + 'For loopback-only debugging only, set allowUnauthenticatedLoopback: true.',
           )
         }

@@ -184,3 +184,87 @@ export function readRelativePath(args, name) {
   }
   return segments.join('/')
 }
+
+/**
+ * @param {Record<string, unknown>} args
+ * @param {string} name
+ * @param {{ minItems?: number, maxItems?: number, maxItemLength?: number, deduplicate?: boolean, required?: boolean }} [options]
+ * @returns {string[] | undefined}
+ */
+export function readStringArray(args, name, options = {}) {
+  const value = args[name]
+  if (value === undefined || value === null) {
+    if (options.required === true) throw invalidArgument(`"${name}" is required`)
+    return undefined
+  }
+  if (!Array.isArray(value)) throw invalidArgument(`"${name}" must be an array of strings`)
+  const maxItemLength = options.maxItemLength ?? 512
+  /** @type {string[]} */
+  const items = []
+  for (let index = 0; index < value.length; index += 1) {
+    const raw = value[index]
+    if (typeof raw !== 'string') throw invalidArgument(`"${name}[${String(index)}]" must be a string`)
+    const trimmed = raw.trim()
+    if (trimmed.length === 0) throw invalidArgument(`"${name}[${String(index)}]" must be a non-empty string`)
+    if (raw.length > maxItemLength) {
+      throw invalidArgument(`"${name}[${String(index)}]" is longer than ${String(maxItemLength)} characters`)
+    }
+    if (options.deduplicate === true && items.includes(trimmed)) continue
+    items.push(trimmed)
+  }
+  if (options.minItems !== undefined && items.length < options.minItems) {
+    throw invalidArgument(`"${name}" must contain at least ${String(options.minItems)} item(s)`)
+  }
+  if (options.maxItems !== undefined && items.length > options.maxItems) {
+    throw invalidArgument(`"${name}" must contain at most ${String(options.maxItems)} item(s)`)
+  }
+  return items
+}
+
+/**
+ * @param {Record<string, unknown>} args
+ * @param {string} name
+ * @param {{ min?: number, max?: number, allowedKeys?: ReadonlySet<string> }} [options]
+ * @returns {Record<string, number> | undefined}
+ */
+export function readIntegerMap(args, name, options = {}) {
+  const value = args[name]
+  if (value === undefined || value === null) return undefined
+  if (!isObject(value)) throw invalidArgument(`"${name}" must be an object mapping ids to integers`)
+  /** @type {Record<string, number>} */
+  const out = Object.create(null)
+  for (const [key, entry] of Object.entries(value)) {
+    const trimmedKey = key.trim()
+    if (trimmedKey.length === 0) throw invalidArgument(`"${name}" keys must be non-empty strings`)
+    if (options.allowedKeys !== undefined && !options.allowedKeys.has(trimmedKey)) {
+      throw invalidArgument(`"${name}" contains unknown key "${trimmedKey}"`)
+    }
+    if (typeof entry !== 'number' || !Number.isSafeInteger(entry)) {
+      throw invalidArgument(`"${name}.${trimmedKey}" must be an integer`)
+    }
+    if (options.min !== undefined && entry < options.min) {
+      throw invalidArgument(`"${name}.${trimmedKey}" must be at least ${String(options.min)}`)
+    }
+    if (options.max !== undefined && entry > options.max) {
+      throw invalidArgument(`"${name}.${trimmedKey}" must be at most ${String(options.max)}`)
+    }
+    out[trimmedKey] = entry
+  }
+  return out
+}
+
+/**
+ * @param {Record<string, unknown>} args
+ * @param {string} name
+ * @param {{ required?: boolean, maxLength?: number }} [options]
+ * @returns {string | undefined}
+ */
+export function readAbsolutePath(args, name, options = {}) {
+  const path = readString(args, name, options)
+  if (path === undefined) return undefined
+  if (path.includes('\0')) throw invalidArgument(`"${name}" must not contain NUL bytes`)
+  if (!isAbsolute(path) && !win32.isAbsolute(path)) {
+    throw invalidArgument(`"${name}" must be an absolute path`)
+  }
+  return path
+}

@@ -91,6 +91,7 @@ export function apply(ctx, config) {
       defaultWaitMs: config.defaultWaitMs,
       workspaceController: () => ctx.get('workspaceController'),
       workspaceRegistry: () => ctx.get('workspaceRegistry'),
+      permissionPresets: () => ctx.get('permissionPresets'),
     }),
     serverInfo: SERVER_INFO,
     instructions: INSTRUCTIONS,

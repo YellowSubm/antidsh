@@ -13,6 +13,8 @@ import {
   blocksText,
   clip,
   extractFailure,
+  extractPendingContext,
+  filterRecordsAfterSeq,
   isAssistantRecord,
   selectAssistantReply,
   summarizeEvent,
@@ -21,6 +23,7 @@ import { inspectGit } from '../git.js'
 import {
   assertAllowedKeys,
   argumentsOf,
+  readAbsolutePath,
   readEnum,
   readInteger,
   readRelativePath,
@@ -29,7 +32,7 @@ import {
 } from './args.js'
 
 const VIEWS = ['summary', 'events', 'diff']
-const ALLOWED_KEYS = ['session_id', 'view', 'before_seq', 'through_seq', 'limit', 'path', 'max_chars']
+const ALLOWED_KEYS = ['session_id', 'view', 'after_seq', 'before_seq', 'through_seq', 'limit', 'path', 'cwd', 'max_chars']
 const DEFAULT_MAX_CHARS = 6000
 const MAX_EVENTS = 50
 const NOISE_TYPES = new Set([
@@ -54,9 +57,9 @@ export function createInspectTool(controller, options = {}) {
     name: 'dsh_inspect',
     description: [
       'Inspect a dsh session without changing it.',
-      'view="summary" reports state, model, recent steps, token usage and cache hit rate;',
+      'view="summary" reports state, model, permission_preset, pending_context, recent steps (optionally filtered with after_seq), token usage and cache hit rate;',
       '"events" pages compact events with next_before_seq;',
-      '"diff" runs read-only git status/stat in the session working directory, plus a single-file diff when path is given.',
+      '"diff" runs read-only git status/stat in the session working directory (or an explicit cwd override), plus a single-file diff when path is given.',
     ].join(' '),
     inputSchema: {
       type: 'object',
@@ -66,6 +69,11 @@ export function createInspectTool(controller, options = {}) {
           type: 'string',
           enum: VIEWS,
           description: 'summary (default) | events | diff',
+        },
+        after_seq: {
+          type: 'integer',
+          minimum: 0,
+          description: 'summary: only return recent_steps, latest_reply, and failure strictly after this sequence.',
         },
         before_seq: {
           type: 'integer',
@@ -86,6 +94,10 @@ export function createInspectTool(controller, options = {}) {
         path: {
           type: 'string',
           description: 'diff: repository-relative file path for a single-file diff.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'diff: optional absolute directory override (useful when the session works in a git worktree).',
         },
         max_chars: {
           type: 'integer',
@@ -119,9 +131,11 @@ export function createInspectTool(controller, options = {}) {
       }
       if (view === 'diff') {
         const path = readRelativePath(args, 'path')
-        return inspectDiff(controller, signal, sessionId, { path, maxChars, inspectGit: gitInspector })
+        const cwd = readAbsolutePath(args, 'cwd', { maxLength: 4096 })
+        return inspectDiff(controller, signal, sessionId, { path, cwd, maxChars, inspectGit: gitInspector })
       }
-      return inspectSummary(controller, signal, sessionId, { maxChars })
+      const afterSeq = readInteger(args, 'after_seq', { min: 0 })
+      return inspectSummary(controller, signal, sessionId, { maxChars, afterSeq })
     },
   }
 }
@@ -130,7 +144,7 @@ export function createInspectTool(controller, options = {}) {
  * @param {any} controller
  * @param {AbortSignal} signal
  * @param {string} sessionId
- * @param {{ maxChars: number }} options
+ * @param {{ maxChars: number, afterSeq?: number }} options
  * @returns {Promise<Record<string, unknown>>}
  */
 async function inspectSummary(controller, signal, sessionId, options) {
@@ -140,17 +154,21 @@ async function inspectSummary(controller, signal, sessionId, options) {
     maxMessages: 20,
   }, signal)
   const records = isObject(page) && Array.isArray(page.records) ? page.records : []
+  const scopedRecords = filterRecordsAfterSeq(records, options.afterSeq)
 
   const projection = await safeProjections(controller, sessionId, signal)
   const values = projectionValues(projection)
 
   const usages = []
-  const steps = []
   for (const record of records) {
     if (isAssistantRecord(record)) {
       const usage = record.event?.data?.usage
       if (isObject(usage)) usages.push(usage)
     }
+  }
+
+  const steps = []
+  for (const record of scopedRecords) {
     if (isObject(record) && isObject(record.event) && !NOISE_TYPES.has(record.event.type)) {
       const step = summarizeEvent(record, Math.min(400, options.maxChars))
       if (step !== null) steps.push(step)
@@ -162,12 +180,14 @@ async function inspectSummary(controller, signal, sessionId, options) {
 
   const recentSteps = steps.slice(-8)
   const queued = isObject(state) && Array.isArray(state.queue) ? state.queue : []
+  const pendingInput = isObject(state) && Array.isArray(state.pendingInput) ? state.pendingInput : []
 
   return {
     session_id: sessionId,
     view: 'summary',
     title: typeof values.title === 'string' ? values.title : null,
     model: modelOf(values),
+    permission_preset: permissionPresetOf(values),
     cursor: isObject(state) && typeof state.cursor === 'number' ? state.cursor : null,
     active: isObject(state) && state.active === true,
     running: isObject(state) && state.running === true,
@@ -177,13 +197,15 @@ async function inspectSummary(controller, signal, sessionId, options) {
       placement: isObject(item) && typeof item.placement === 'string' ? item.placement : null,
       preview: isObject(item) ? clip(blocksText(item.content), 200) : '',
     })),
-    pending_input: isObject(state) && Array.isArray(state.pendingInput) ? state.pendingInput : [],
+    pending_input: pendingInput,
+    pending_context: extractPendingContext(records, pendingInput),
     recent_steps: recentSteps,
-    latest_reply: selectAssistantReply(records, options.maxChars),
-    failure: extractFailure(records),
+    latest_reply: selectAssistantReply(scopedRecords, options.maxChars),
+    failure: extractFailure(scopedRecords),
     usage,
     events: {
       scanned: records.length,
+      after_seq: options.afterSeq ?? null,
       has_more: page?.hasMore === true,
       cursor: isObject(page) && typeof page.cursor === 'number' ? page.cursor : null,
     },
@@ -244,7 +266,7 @@ async function inspectEvents(controller, signal, sessionId, options) {
  * @param {any} controller
  * @param {AbortSignal} signal
  * @param {string} sessionId
- * @param {{ path?: string, maxChars: number, inspectGit: typeof inspectGit }} options
+ * @param {{ path?: string, cwd?: string, maxChars: number, inspectGit: typeof inspectGit }} options
  * @returns {Promise<Record<string, unknown>>}
  */
 async function inspectDiff(controller, signal, sessionId, options) {
@@ -252,7 +274,8 @@ async function inspectDiff(controller, signal, sessionId, options) {
   if (!session.found) {
     throw new McpError(-32602, `Session not found: ${sessionId}`)
   }
-  if (session.cwd === null) {
+  const effectiveCwd = options.cwd ?? session.cwd
+  if (effectiveCwd === null) {
     return {
       session_id: sessionId,
       view: 'diff',
@@ -263,7 +286,7 @@ async function inspectDiff(controller, signal, sessionId, options) {
     }
   }
   const git = await options.inspectGit({
-    cwd: session.cwd,
+    cwd: effectiveCwd,
     path: options.path,
     maxChars: options.maxChars,
     signal,
@@ -271,6 +294,7 @@ async function inspectDiff(controller, signal, sessionId, options) {
   return {
     session_id: sessionId,
     view: 'diff',
+    ...(options.cwd !== undefined ? { session_cwd: session.cwd } : {}),
     ...git,
     note: 'Read-only: git status --short, git diff --stat, and an optional single-file diff. Nothing is staged or written.',
   }
@@ -330,4 +354,14 @@ function modelOf(values) {
   const model = typeof candidate.model === 'string' ? candidate.model : null
   if (provider === null || model === null) return null
   return { provider, model }
+}
+
+/**
+ * @param {Record<string, any>} values
+ * @returns {string | null}
+ */
+function permissionPresetOf(values) {
+  const permissions = values.permissions
+  if (!isObject(permissions)) return null
+  return typeof permissions.currentValue === 'string' ? permissions.currentValue : null
 }
