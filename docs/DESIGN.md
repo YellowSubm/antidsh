@@ -1,5 +1,8 @@
 # antidsh 架构与协议设计文档
 
+> [!NOTE]
+> 本文档为 v0.1 初版架构设计基准（以初版 `dsh web` 为假定环境）。v0.2 零配置自动发现与 v0.3 多会话 `wait-any`、`antidsh-watch`、模型/权限预设及增量观测请以 [README.md](../README.md) 与 `src/` 源码为准。
+
 > 本文档基于对本地参考仓库 `ref/deepseek-harness` 的源码核查编写，所有 `dsh` 服务与类型签名均对照真实源码确认。
 
 ---

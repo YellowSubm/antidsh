@@ -38,6 +38,7 @@ if ($LASTEXITCODE -ge 8) {
 # Stamp the resolved absolute path of antidsh-bridge.mjs so Antigravity can
 # spawn Node regardless of the active workspace cwd.
 $bridgePath = [IO.Path]::GetFullPath((Join-Path $destination 'bridge\antidsh-bridge.mjs'))
+$watchPath = [IO.Path]::GetFullPath((Join-Path $destination 'bin\antidsh-watch.cmd'))
 $mcpConfigPath = Join-Path $destination 'mcp_config.json'
 $mcpConfig = [ordered]@{
     mcpServers = [ordered]@{
@@ -56,5 +57,6 @@ $mcpConfig = [ordered]@{
 
 Write-Host "[antidsh] Installed/updated Antigravity plugin at $destination"
 Write-Host "[antidsh] Bridge script: $bridgePath"
+Write-Host "[antidsh] Event watcher: $watchPath"
 Write-Host "[antidsh] Enable 'AntiDSH' (antidsh) in Antigravity's Plugins panel."
 exit 0

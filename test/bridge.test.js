@@ -163,3 +163,51 @@ test('notifications/cancelled aborts the matching in-flight request', async () =
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('bridge declares tools.listChanged and emits notifications/tools/list_changed when dsh comes online or restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antidsh-bridge-notify-'))
+  try {
+    const notifications = []
+    const fetchImpl = async (_url, init) => {
+      const req = JSON.parse(init.body)
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: '[]' }] } }),
+        { status: 200 },
+      )
+    }
+
+    const bridge = createBridgeHandler({
+      env: { DSH_HOME: dir },
+      fetchImpl,
+      onNotify: (note) => notifications.push(note),
+    })
+
+    const init = await bridge.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    assert.equal(init.result.capabilities.tools.listChanged, true)
+
+    await bridge.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    assert.equal(bridge.checkOnlineTransition(), false)
+
+    const rtPath = join(dir, 'antidsh-runtime.json')
+    writeFileSync(rtPath, JSON.stringify({ url: 'http://127.0.0.1:41001/antidsh/mcp', token: 'tok-1', pid: 100 }), 'utf8')
+    assert.equal(bridge.checkOnlineTransition(), true)
+    assert.equal(notifications.length, 1)
+    assert.equal(notifications[0].method, 'notifications/tools/list_changed')
+
+    // Subsequent poll with same runtime does not re-emit.
+    assert.equal(bridge.checkOnlineTransition(), false)
+
+    // Restarting dsh on a new PID/port emits again on next call or transition check.
+    writeFileSync(rtPath, JSON.stringify({ url: 'http://127.0.0.1:42002/antidsh/mcp', token: 'tok-2', pid: 200 }), 'utf8')
+    await bridge.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'dsh_session', arguments: { action: 'list' } },
+    })
+    assert.equal(notifications.length, 2)
+    assert.equal(notifications[1].method, 'notifications/tools/list_changed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
